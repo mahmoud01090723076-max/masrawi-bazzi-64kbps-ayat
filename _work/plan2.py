@@ -264,6 +264,43 @@ def main():
             units[k]["start"] = units[k - 1]["end"]
     for r in repaired:
         print("MONO_FIX", r, flush=True)
+    # muqattaat / single-token first ayah: end must reach the next unit's start
+    MUQ = set()
+    fixed = []
+    for k in range(len(units) - 1):
+        u = units[k]
+        if u.get("kind") != "ayah" or not u.get("expected"):
+            continue
+        toks = u["expected"].split()
+        if len(toks) > 2:
+            continue
+        s_i = surah_of_ayah(u["ayah"])
+        if u["ayah"] != SA[s_i - 1]:
+            continue
+        p0 = pairs.get(u["ayah"])
+        nxt_ayah = u["ayah"] + 1
+        nxt_tok = norm_ar(W[A[nxt_ayah]].split()[0]) if nxt_ayah < len(A) else ""
+        q = None
+        if p0 is None:
+            import bisect as _bs
+            p0 = _bs.bisect_left([w["start"] for w in gw], u["start"]) - 1
+            if p0 < 0:
+                p0 = 0
+        if nxt_tok:
+            for cand in range(p0 + 1, min(p0 + 12, len(gw))):
+                if difflib.SequenceMatcher(None, gw[cand]["norm"], nxt_tok).ratio() >= 0.55:
+                    q = cand
+                    break
+        if q is not None and gw[q]["start"] > u["start"]:
+            fixed.append((u["key"], round(u["end"], 2), round(gw[q]["start"], 2)))
+            u["end"] = gw[q]["start"]
+            if units[k + 1]["start"] < u["end"]:
+                units[k + 1]["start"] = u["end"]
+        elif units[k + 1]["start"] > u["end"]:
+            fixed.append((u["key"], round(u["end"], 2), round(units[k + 1]["start"], 2)))
+            u["end"] = units[k + 1]["start"]
+    for f in fixed:
+        print("MUQ_FIX", f, flush=True)
     # cut points between consecutive units
     env = np.full(total // HOP + 2, -100.0, dtype=np.float32)
     med = {}

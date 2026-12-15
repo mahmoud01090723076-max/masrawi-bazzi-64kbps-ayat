@@ -1,29 +1,49 @@
-import json,sys,bisect,difflib
-sys.path.insert(0,'/tmp/bazzi_work')
-from checks import norm_ar, sim
-plan=json.load(open('/tmp/bazzi_work/plan_bazzi.json'))
-surahs=[int(x) for x in sys.argv[1].split(',')]
-units=[u for u in plan['units'] if u.get('key') and int(u['key'][:3]) in surahs and u.get('expected')]
-gw=[]
-for p in plan['pages']:
-    a=json.load(open('/tmp/bazzi_work/asr_%03d.json'%p)); off=float(plan['page_offsets'][str(p)])
-    for w in a['words']: gw.append((w['start']+off,w['end']+off,w['norm']))
-gw.sort(); starts=[w[0] for w in gw]; ends=[w[1] for w in gw]
-by={u['key']:u for u in units}
-for u in units:
-    ew=[norm_ar(x) for x in u['expected'].split()]
-    i0=bisect.bisect_left(starts,u['start']); first=gw[i0][2] if i0<len(gw) and starts[i0]<u['end'] else ''
-    i1=bisect.bisect_right(ends,u['end'])-1; last=gw[i1][2] if i1>=0 and ends[i1]>u['start'] else ''
-    s1,s2=sim(ew[0],first),sim(ew[-1],last)
-    if s1<0.55 or s2<0.55:
-        k=int(u['key'][:3]); n=int(u['key'][3:])
-        nk='%03d%03d'%(k,n+1)
-        nx=by.get(nk)
-        nfirst=norm_ar(nx['expected'].split()[0]) if nx and nx.get('expected') else ''
-        flag=''
-        if nfirst and sim(last,nfirst)>=0.6: flag='REAL_NEXT_IN_FILE'
-        elif s1<0.55 and sim(first,ew[0])<0.55:
-            prev='%03d%03d'%(k,n-1); pv=by.get(prev)
-            plast=norm_ar(pv['expected'].split()[-1]) if pv and pv.get('expected') else ''
-            if plast and sim(first,plast)>=0.6: flag='REAL_PREV_TAIL'
-        print('%-8s s1=%.2f s2=%.2f exp[%s..%s] got[%s..%s] %s'%(u['key'],s1,s2,ew[0],ew[-1],first,last,flag))
+"""edgecheck.py <surah> <dumps...> -> per-unit: distance from the plan's edges to the matched
+first/last ASR word. delta_start = start - first_word.start (negative = file starts after the word
+onset). delta_end = end - last_word.end (positive = trailing silence kept)."""
+import json, sys, difflib, re
+
+DIAC = re.compile("[\u064B-\u065F\u0670\u06D6-\u06ED\u08F0-\u08FF\u0640\u0653-\u0655\u06E1-\u06E9\u06DD-\u06DF\u0870-\u088F]")
+NM = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي", "ة": "ه", "ؤ": "و", "ئ": "ي", "ء": "", "ٓ": "", "ۥ": "و", "ۦ": "ي"})
+
+
+def norm(s):
+    s = DIAC.sub("", s).translate(NM)
+    return "".join(c for c in s if "\u0600" <= c <= "\u06FF").strip()
+
+
+def sim(a, b):
+    a, b = norm(a), norm(b)
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+surah = sys.argv[1]
+plan = json.load(open("/tmp/bazzi_work/plan8.json"))
+words = []
+for f in sys.argv[2:]:
+    words += json.load(open(f))["words"]
+words.sort(key=lambda w: w["start"])
+bad = 0
+for u in plan["units"]:
+    if not u["key"] or u["key"][:3] != surah or not u["expected"]:
+        continue
+    exp = u["expected"].split()
+    def best(tok, centre):
+        cand = [(sim(tok, w["text"]), w) for w in words if abs(w["start"] - centre) < 2.0]
+        if not cand:
+            return None, 0.0
+        cand.sort(key=lambda c: -c[0])
+        return cand[0][1], cand[0][0]
+    wf, sf = best(exp[0], u["start"])
+    wl, sl = best(exp[-1], u["end"])
+    ds = u["start"] - wf["start"] if wf else 99
+    de = u["end"] - wl["end"] if wl else 99
+    flag = "  <== " if (abs(ds) > 0.55 or abs(de) > 0.75 or sf < 0.5 or sl < 0.5) else ""
+    if flag:
+        bad += 1
+    print("%s ds=%+.2f de=%+.2f sf=%.2f sl=%.2f  %s|%s" % (u["key"], ds, de, sf, sl, exp[0], exp[-1]), flag)
+print("flagged:", bad)

@@ -1,0 +1,244 @@
+"""Plan for the Bazzi master: global ASR-to-text alignment, hafs ayah boundaries.
+
+Produces plan_bazzi.json in the same shape enc.py expects:
+  pages, page_offsets (sec), units[{key,kind,start,end,cov,expected}], continuous_cuts
+"""
+import json, os, sys, difflib
+import numpy as np
+import subprocess
+
+SR = 22050
+HOP = 220
+WORK = "/tmp/bazzi_work"
+PAGES_DIR = "/downloads/bp"
+
+
+def norm_ar(s):
+    import re
+    DIAC = re.compile("[\u064B-\u065F\u0670\u06D6-\u06ED\u08F0-\u08FF\u0640\u0653-\u0655\u06E1-\u06E9\u06DD-\u06DF\u0870-\u088F]")
+    NORM_MAP = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي", "ة": "ه",
+                              "ؤ": "و", "ئ": "ي", "ء": "", "ٓ": "", "ۥ": "و", "ۦ": "ي"})
+    s = DIAC.sub("", s).translate(NORM_MAP)
+    return "".join(ch for ch in s if "\u0600" <= ch <= "\u06FF").strip()
+
+
+def decode(path, sr=SR):
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-ac", "2", "-ar", str(sr),
+                          "-f", "s16le", "-"], capture_output=True, check=True).stdout
+    return np.frombuffer(raw, dtype=np.int16).reshape(-1, 2).copy()
+
+
+def envelope(x, sr=SR):
+    mono = x.mean(axis=1).astype(np.float64)
+    n = len(mono) // HOP
+    rms = np.sqrt((mono[:n * HOP].reshape(n, HOP) ** 2).mean(axis=1)) / 32768.0
+    return 20 * np.log10(np.maximum(rms, 1e-9))
+
+
+def gap_cut(env, hop, t_a, t_b, page_median, pre=0.15, post=0.45, min_run=0.08):
+    if t_b - t_a > 0.10:
+        anchor = (t_a + t_b) / 2.0
+        lo, hi = t_a - pre, t_b + post
+    else:
+        anchor = t_b - 0.025
+        lo, hi = anchor - pre, anchor + post
+    thr = page_median - 9.0
+    i0 = max(0, int(lo / hop))
+    i1 = min(len(env), int(hi / hop))
+    seg = env[i0:i1]
+    if len(seg) < 2:
+        return t_b - 0.025, True
+    quiet = seg < thr
+    runs, i = [], 0
+    while i < len(quiet):
+        if quiet[i]:
+            j = i
+            while j < len(quiet) and quiet[j]:
+                j += 1
+            runs.append((i, j))
+            i = j
+        else:
+            i += 1
+    runs = [r for r in runs if (r[1] - r[0]) * hop >= min_run]
+    if not runs:
+        return t_b - 0.025, True
+    best = min(runs, key=lambda r: abs((i0 + (r[0] + r[1]) / 2.0) * hop - anchor))
+    return (i0 + (best[0] + best[1]) / 2.0) * hop, False
+
+
+BASM = ["بسم", "الله", "الرحمن", "الرحيم"]
+
+
+def is_basm(norm_words, i):
+    if i + 3 >= len(norm_words):
+        return False
+    a, b, c, d = norm_words[i:i + 4]
+    return a.startswith("بسم") and b.startswith("الله") and "رحمن" in c and "رحيم" in d
+
+
+def main():
+    pages = [int(x) for x in sys.argv[1].split(",")] if len(sys.argv) > 1 else list(range(1, 50))
+    d = json.load(open(os.path.join(WORK, "bazzi_hafsidx.json")))
+    W, A, P, S, surahs = d["words"], d["ayah_starts"], d["page_starts"], d["surah_starts"], d["surahs"]
+    nwords = len(W)
+    # ayah end helper
+    def ayah_end(i):
+        return A[i + 1] if i + 1 < len(A) else nwords
+    import bisect
+    SA = [max(0, bisect.bisect_right(A, w) - 1) for w in S] + [len(A)]
+    def surah_of_ayah(i):
+        return max(1, bisect.bisect_right(SA, i))
+    def ayah_key(i):
+        s = surah_of_ayah(i)
+        return "%03d%03d" % (s, i - SA[s - 1] + 1)
+
+    # page offsets / envelopes (cached)
+    nstart, envs, total = {}, {}, 0
+    for p in pages:
+        ep = os.path.join(WORK, "env_%03d.npy" % p)
+        npth = os.path.join(WORK, "ns_%03d.npy" % p)
+        if os.path.exists(ep) and os.path.exists(npth):
+            e = np.load(ep); ns = int(np.load(npth)[0])
+        else:
+            x = decode(os.path.join(PAGES_DIR, "Page_%03d.mp3" % p))
+            e = envelope(x); ns = len(x)
+            np.save(ep, e); np.save(npth, np.array([ns]))
+            del x
+        envs[p] = e; nstart[p] = total; total += ns
+        print("page %d %.2fs" % (p, ns / SR), flush=True)
+
+    # global asr stream
+    gw, basms = [], []
+    for p in pages:
+        a = json.load(open(os.path.join(WORK, "asr_%03d.json" % p)))
+        off = nstart[p] / SR
+        for w in a["words"]:
+            gw.append({"start": w["start"] + off, "end": w["end"] + off,
+                       "text": w["text"], "norm": w["norm"], "page": p})
+    norms = [w["norm"] for w in gw]
+    skip = set()
+    i = 0
+    while i < len(gw):
+        if is_basm(norms, i):
+            if i > 0:  # a surah-opening basmalah that is not in the text
+                basms.append((gw[i]["start"], gw[i + 3]["end"], i))
+                skip |= {i, i + 1, i + 2, i + 3}
+            i += 4
+        else:
+            i += 1
+    keep = [k for k in range(len(gw)) if k not in skip]
+    print("asr words %d, basmalah occurrences %d, kept %d" % (len(gw), len(basms), len(keep)), flush=True)
+
+    # text words for the page span
+    w0, w1 = P[pages[0] - 1], (P[pages[-1]] if pages[-1] < len(P) else nwords)
+    tstart = w0
+    tw = [norm_ar(x) for x in W[tstart:w1]]
+    got = [gw[k]["norm"] for k in keep]
+    sm = difflib.SequenceMatcher(None, tw, got, autojunk=False)
+    pairs = {}
+    pt = pg = 0
+    for blk in sm.get_matching_blocks():
+        nt, ng = blk.a - pt, blk.b - pg
+        if nt > 0 and ng > 0:
+            k = min(nt, ng)
+            if abs(nt - ng) <= max(4, 0.25 * max(nt, ng)):
+                for j in range(k):
+                    pairs[pt + j + tstart] = keep[pg + j]
+        for j in range(blk.size):
+            pairs[blk.a + j + tstart] = keep[blk.b + j]
+        pt, pg = blk.a + blk.size, blk.b + blk.size
+    print("matched %d / %d text words (%.1f%%)" % (len(pairs), len(tw), 100.0 * len(pairs) / len(tw)), flush=True)
+
+    # ayah boundaries inside the span
+    ai0 = max(0, bisect.bisect_right(A, tstart) - 1)
+    ayahs = []
+    i = ai0
+    while i < len(A) and A[i] < w1:
+        ayahs.append(i); i += 1
+    anchors = sorted(pairs.items())
+
+    def time_of_word(wi):
+        if wi in pairs:
+            return gw[pairs[wi]]["start"], gw[pairs[wi]]["end"]
+        prev = None; nxt = None
+        for k, g in anchors:
+            if k < wi:
+                prev = (k, g)
+            elif k > wi:
+                nxt = (k, g); break
+        if prev is None and nxt is None:
+            return 0.0, 0.0
+        if prev is None:
+            return gw[nxt[1]]["start"], gw[nxt[1]]["start"]
+        if nxt is None:
+            return gw[prev[1]]["end"], gw[prev[1]]["end"]
+        t0 = gw[prev[1]]["end"]; t1 = gw[nxt[1]]["start"]
+        frac = (wi - prev[0]) / max(1, (nxt[0] - prev[0]))
+        t = t0 + frac * max(0.0, t1 - t0)
+        return t, t
+
+    # units: basmalah units + ayah units
+    units = []
+    for (b0, b1, idx) in basms:
+        # surah that starts right after this basmalah
+        nxt = [k for k in keep if k > idx]
+        if nxt:
+            tw_next = None
+            for k, g in anchors:
+                if g >= nxt[0]:
+                    tw_next = k; break
+            if tw_next is not None:
+                s = surah_of_ayah(max(0, bisect.bisect_right(A, tw_next) - 1))
+                units.append({"kind": "basmalah", "key": "%03d000" % s, "start": b0, "end": b1,
+                              "ayah": None, "cov": None})
+    for i in ayahs:
+        a0, a1 = A[i], ayah_end(i)
+        if a1 > w1:
+            a1 = w1
+        s0, e0 = time_of_word(a0)
+        s1, e1 = time_of_word(a1 - 1)
+        cov = sum(1 for k in range(a0, a1) if k in pairs)
+        units.append({"kind": "ayah", "key": ayah_key(i), "start": s0, "end": e1,
+                      "ayah": i, "cov": [cov, a1 - a0],
+                      "expected": " ".join(W[a0:a1])})
+    units.sort(key=lambda u: u["start"])
+    # cut points between consecutive units
+    env = np.full(total // HOP + 2, -100.0, dtype=np.float32)
+    med = {}
+    for p in pages:
+        e = envs[p]
+        env[(nstart[p] + np.arange(len(e)) * HOP) // HOP] = e
+        med[p] = float(np.median(e))
+    hop = HOP / SR
+    def page_of(t):
+        s = int(t * SR)
+        for p in pages:
+            if nstart[p] <= s < nstart[p] + int(np.load(os.path.join(WORK, "ns_%03d.npy" % p))[0]):
+                return p
+        return pages[-1]
+    cuts, cont = [0.0], []
+    for k in range(1, len(units)):
+        ta = units[k - 1]["end"]; tb = units[k]["start"]
+        c, is_c = gap_cut(env, hop, ta, tb, med[page_of(tb)])
+        cuts.append(c)
+        if is_c:
+            cont.append({"after": units[k - 1]["key"], "before": units[k]["key"], "t": round(c, 3)})
+    cuts.append(total / SR)
+    for k in range(1, len(cuts)):
+        if cuts[k] <= cuts[k - 1]:
+            cuts[k] = cuts[k - 1] + 0.05
+    out = {"pages": pages, "total_dur": round(total / SR, 3),
+           "page_offsets": {str(p): round(nstart[p] / SR, 4) for p in pages},
+           "continuous_cuts": cont, "units": []}
+    for k, u in enumerate(units):
+        out["units"].append({"i": k, "kind": u["kind"], "key": u["key"],
+                             "start": round(cuts[k], 4), "end": round(cuts[k + 1], 4),
+                             "ayah": u["ayah"], "cov": u["cov"], "expected": u.get("expected")})
+    json.dump(out, open(os.path.join(WORK, "plan_bazzi.json"), "w"), ensure_ascii=False, indent=1)
+    print("plan: %d units, %.2fs, %d continuous cuts" % (len(units), total / SR, len(cont)))
+    bad = [(u["key"], u["cov"]) for u in out["units"] if u["cov"] and u["cov"][0] / max(1, u["cov"][1]) < 0.5]
+    print("low coverage:", bad[:20], len(bad))
+
+
+if __name__ == "__main__":
+    main()

@@ -166,6 +166,12 @@ def main():
                 out.append(page_audio(p)[a - ps:b - ps])
         return np.concatenate(out, axis=0) if out else np.zeros((0, 2), np.int16)
 
+    last = pages[-1]
+    if last not in ns:
+        f = "%s/%s_%03d.mp3" % (args.page_dir, args.prefix, last)
+        x = decode(f)
+        ns[last] = len(x)
+        cache[last] = x
     units = [u for u in plan["units"] if u.get("key") and int(u["key"][:3]) in surahs]
     for rec in units:
         key = rec["key"]

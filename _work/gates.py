@@ -60,7 +60,10 @@ def main():
 
     for s in surahs:
         n = h["surahs"][s - 1]["ayah_count"]
-        exp = {"%03d000" % s} | {"%03d%03d" % (s, i) for i in range(1, n + 1)}
+        if s in (1, 9):
+            exp = {"%03d%03d" % (s, i) for i in range(1, n + 1)}
+        else:
+            exp = {"%03d000" % s} | {"%03d%03d" % (s, i) for i in range(1, n + 1)}
         present = {k for k in exp if os.path.exists(os.path.join(args.dir, k + ".mp3"))}
         extra = [k for k in by_key if k.startswith("%03d" % s) and k not in exp]
         r = {"expected": len(exp), "present": len(present), "missing": sorted(exp - present),

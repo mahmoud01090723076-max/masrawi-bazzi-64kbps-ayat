@@ -1,4 +1,11 @@
-"""Extra gates for a built surah set: edges, autocorrelation, gap-18, rate baseline."""
+"""Extra gates for a built surah set.
+
+Policy (user rule, 15 Dec 2026): a repeated ayah INSIDE its own file is the
+reciter's deliberate repetition - keep it. Only content from a NEIGHBOURING
+ayah inside a file is a defect. So autocorrelation and long durations are
+INFORMATIONAL; the decision rests on edge matching (first word = first word of
+the ayah, last word = last word), confirmed with the small model.
+"""
 import argparse, json, os, subprocess, sys, bisect, difflib
 import numpy as np
 
@@ -69,6 +76,8 @@ def main():
     ap.add_argument("--asr-dir", default="/tmp/bazzi_work")
     ap.add_argument("--surahs", required=True)
     ap.add_argument("--rate", type=float, default=0.0)
+    ap.add_argument("--skip-ac", action="store_true")
+    ap.add_argument("--plans", default="", help="comma list of plan files to use for rate check")
     args = ap.parse_args()
     surahs = [int(x) for x in args.surahs.split(",")]
     plan = json.load(open(args.plan))
@@ -113,9 +122,18 @@ def main():
         if s1 < 0.55 or s2 < 0.55:
             edge_bad.append((key, round(s1, 2), round(s2, 2), ew[0], first, ew[-1], last))
         r = (u["end"] - u["start"]) / max(1, len(ew))
-        if r > ref * 2.2 or r < ref * 0.35:
-            rate_bad.append((key, round(r, 2), len(ew), round(u["end"] - u["start"], 1)))
+        if len(ew) <= 3:
+            # short units: compare against the surah median with a wider band, and never
+            # reject a one-word madd letter (الم، حم، يس...) which naturally runs 3-8x
+            madd = len(ew) == 1 and ew[0] in ("الم", "المص", "المص", "حم", "عسق", "كهيعص", "طه",
+                                              "طس", "طسم", "يس", "ص", "ق", "ن", "الر", "المر", "حمعسق")
+            if not madd and (r > ref * 1.6 or r < ref * 0.6):
+                rate_bad.append((key, "SHORT", round(r, 2), len(ew), round(u["end"] - u["start"], 1)))
+        elif r > ref * 2.2 or r < ref * 0.35:
+            rate_bad.append((key, "LONG", round(r, 2), len(ew), round(u["end"] - u["start"], 1)))
         # autocorrelation
+        if args.skip_ac:
+            continue
         e = env_of(mp3)
         c, lag = autocorr_peak(e)
         if c > 0.85:
@@ -137,10 +155,10 @@ def main():
     print("edge mismatches: %d" % len(edge_bad))
     for x in edge_bad[:12]:
         print("   ", x)
-    print("rate outliers: %d" % len(rate_bad))
+    print("rate INFO (long = allowed if edges match): %d" % len(rate_bad))
     for x in rate_bad[:12]:
         print("   ", x)
-    print("autocorrelation suspects: %d" % len(ac_bad))
+    print("autocorrelation INFO (repeat inside file = allowed): %d" % len(ac_bad))
     for x in ac_bad[:12]:
         print("   ", x)
     print("gap18 suspects: %d" % len(g18_bad))
